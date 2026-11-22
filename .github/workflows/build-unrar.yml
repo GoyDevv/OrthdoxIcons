@@ -1,0 +1,108 @@
+name: Build offline UnRAR bundle
+
+on:
+  push:
+    branches:
+      - tools/unrar-bundle
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build-unrar:
+    name: Build UnRAR for Linux x86-64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ca-certificates curl tar zip file
+
+      - name: Download official UnRAR source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/unrar-src" "$RUNNER_TEMP/package"
+          curl --fail --location --retry 3 https://www.rarlab.com/rar/unrarsrc-7.3.2.tar.gz \
+            --output "$RUNNER_TEMP/unrarsrc-7.3.2.tar.gz"
+          tar -xzf "$RUNNER_TEMP/unrarsrc-7.3.2.tar.gz" -C "$RUNNER_TEMP/unrar-src"
+
+      - name: Compile UnRAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          MAKEFILE="$(find "$RUNNER_TEMP/unrar-src" -type f -iname makefile -print -quit)"
+          test -n "$MAKEFILE"
+          SRC_DIR="$(dirname "$MAKEFILE")"
+          cd "$SRC_DIR"
+
+          if ! make -f "$MAKEFILE" -j2 LDFLAGS="-static"; then
+            echo "Static link unavailable; rebuilding with shared system libraries."
+            make -f "$MAKEFILE" clean || true
+            make -f "$MAKEFILE" -j2
+          fi
+
+          BIN="$(find "$SRC_DIR" -maxdepth 2 -type f -name unrar -perm -111 -print -quit)"
+          test -n "$BIN"
+          OUT="$RUNNER_TEMP/package/unrar-linux-x86_64"
+          mkdir -p "$OUT"
+          install -m 0755 "$BIN" "$OUT/unrar"
+
+          LICENSE="$(find "$SRC_DIR" -maxdepth 2 -type f \( -iname license.txt -o -iname license \) -print -quit)"
+          test -n "$LICENSE"
+          cp "$LICENSE" "$OUT/LICENSE-UnRAR.txt"
+          cp "$RUNNER_TEMP/unrarsrc-7.3.2.tar.gz" "$OUT/"
+
+          cat > "$OUT/README.txt" <<'EOF'
+          UnRAR 7.3.2 - Linux x86-64 offline bundle
+
+          Contents:
+            unrar                    Compiled command-line extractor
+            LICENSE-UnRAR.txt        Upstream license
+            unrarsrc-7.3.2.tar.gz    Original RARLAB source archive
+            BUILD-INFO.txt           Linkage details
+            SHA256SUMS.txt           Binary checksum
+
+          Run:
+            chmod +x ./unrar
+            ./unrar
+
+          Extract an archive:
+            ./unrar x "/path/to/archive.rar" "/path/to/output/"
+
+          For a password-protected archive, UnRAR prompts for the password.
+          For non-interactive use:
+            ./unrar x -p"YOUR_PASSWORD" "/path/to/archive.rar" "/path/to/output/"
+
+          Target: Linux x86-64 (AMD64). The build tries to produce a static
+          executable first. If it falls back to dynamic linking, the needed
+          system libraries are listed in BUILD-INFO.txt and can limit
+          compatibility with older Linux distributions.
+
+          This is an extractor, not a RAR archive creator. Review the included
+          upstream license before redistribution or use.
+          EOF
+
+          file "$OUT/unrar" > "$OUT/BUILD-INFO.txt"
+          ldd "$OUT/unrar" >> "$OUT/BUILD-INFO.txt" 2>&1 || true
+          sha256sum "$OUT/unrar" > "$OUT/SHA256SUMS.txt"
+          "$OUT/unrar" -? > /dev/null 2>&1 || true
+
+      - name: Create ZIP bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/package"
+          zip -9 -r "$GITHUB_WORKSPACE/unrar-linux-x86_64.zip" unrar-linux-x86_64
+          unzip -l "$GITHUB_WORKSPACE/unrar-linux-x86_64.zip"
+
+      - name: Upload offline bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: unrar-linux-x86_64
+          path: unrar-linux-x86_64.zip
+          if-no-files-found: error
+          retention-days: 30
